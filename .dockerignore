@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+.git/
+.gitignore
+.idea/
+.vscode/
+logs/
+*.log
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+README.md.bak
+deploy/cloudflared/credentials/
+.env

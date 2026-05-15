@@ -1,0 +1,4 @@
+ocpp>=2.0.0,<3        # mobilityhouse/ocpp — uses call.BootNotification dataclass style
+websockets>=12.0,<14  # used by ocpp lib for the WS transport
+aiohttp>=3.9,<4       # cable API + WS stream (charger side)
+httpx>=0.27,<1        # car-side HTTP client

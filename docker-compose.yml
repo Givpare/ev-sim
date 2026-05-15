@@ -1,0 +1,128 @@
+# EV Sim — production deployment.
+#
+# Three services:
+#   charger      — virtual 120 kW CCS2 dual-gun charger speaking OCPP 1.6J to your CPMS
+#   car          — virtual EV companion app, talks to `charger` over the Docker network
+#   cloudflared  — Cloudflare Tunnel that publishes the dashboards over HTTPS
+#                  WITHOUT requiring a public IP, port-forwarding or router changes
+#
+# Quick start:
+#   cp .env.example .env
+#   # edit .env to set CPMS_URL etc.
+#   docker compose up -d --build charger car
+#   docker compose logs -f
+#
+# To enable public HTTPS access via Cloudflare Tunnel:
+#   1. Follow deploy/cloudflared/SETUP.md to create a tunnel + credentials
+#   2. Drop the tunnel JSON in deploy/cloudflared/credentials/
+#   3. Edit deploy/cloudflared/config.yml with your hostnames
+#   4. docker compose up -d cloudflared
+#
+# Common ops:
+#   docker compose ps              # what's running
+#   docker compose logs -f car     # tail car logs
+#   docker compose restart charger # bounce charger
+#   docker compose down            # stop everything
+
+name: ev-sim
+
+services:
+  charger:
+    build: .
+    image: ev-sim:latest
+    container_name: ev-sim-charger
+    restart: unless-stopped
+    environment:
+      CPMS_URL: ${CPMS_URL:-ws://localhost:9220/ocpp}
+      CP_ID: ${CP_ID:-CP-VIRT-001}
+      CP_VENDOR: ${CP_VENDOR:-EVSim}
+      CP_MODEL: ${CP_MODEL:-Virt-DC-120-Dual}
+      CP_CONNECTORS: ${CP_CONNECTORS:-2}
+      CP_CONN_TYPE: ${CP_CONN_TYPE:-CCS2}
+      CP_MAX_KW: ${CP_MAX_KW:-120}
+      CP_STATION_MAX_KW: ${CP_STATION_MAX_KW:-120}
+      CP_VOLTAGE: ${CP_VOLTAGE:-400}
+      METER_INTERVAL_S: ${METER_INTERVAL_S:-30}
+      HEARTBEAT_S: ${HEARTBEAT_S:-60}
+      ACCEPT_ANY_ID_TAG: ${ACCEPT_ANY_ID_TAG:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_DIR: /app/logs
+      CAR_API_HOST: 0.0.0.0
+      CAR_API_PORT: "9000"
+    ports:
+      # Only published locally; cloudflared tunnels them out.
+      # Change "127.0.0.1:9000" to "9000" if you also want LAN access.
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - charger-logs:/app/logs
+    networks:
+      - ev-sim
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9000/v1/station', timeout=2).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  car:
+    build: .
+    image: ev-sim:latest
+    container_name: ev-sim-car
+    restart: unless-stopped
+    depends_on:
+      charger:
+        condition: service_started
+    command:
+      - python
+      - -m
+      - virtual_car
+      - --charger-url
+      - http://charger:9000
+      - --dashboard-host
+      - 0.0.0.0
+    environment:
+      ID_TAG: ${ID_TAG:-RFID001}
+      CONNECTOR: ${CONNECTOR:-1}
+      BATTERY_KWH: ${BATTERY_KWH:-60}
+      START_SOC: ${START_SOC:-25}
+      TARGET_SOC: ${TARGET_SOC:-95}
+      MAX_AC_KW: ${MAX_AC_KW:-0}
+      MAX_DC_KW: ${MAX_DC_KW:-120}
+      DASHBOARD_PORT: "9100"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_DIR: /app/logs
+    ports:
+      - "127.0.0.1:9100:9100"
+    volumes:
+      - car-logs:/app/logs
+    networks:
+      - ev-sim
+
+  # OPTIONAL: Cloudflare Tunnel — publishes the dashboards over HTTPS
+  # with no public IP and no port forwarding. Comment this service out
+  # if you only need LAN/intranet access.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ev-sim-tunnel
+    restart: unless-stopped
+    # Run the tunnel in "config" mode using a credentials JSON.
+    command: tunnel --config /etc/cloudflared/config.yml run
+    depends_on:
+      - charger
+      - car
+    volumes:
+      - ./deploy/cloudflared/config.yml:/etc/cloudflared/config.yml:ro
+      - ./deploy/cloudflared/credentials:/etc/cloudflared/credentials:ro
+    networks:
+      - ev-sim
+    profiles:
+      # Don't start by default — opt in with `docker compose --profile public up`
+      - public
+
+networks:
+  ev-sim:
+    driver: bridge
+
+volumes:
+  charger-logs:
+  car-logs:
