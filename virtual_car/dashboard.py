@@ -42,6 +42,7 @@ class CarActions(Protocol):
     async def unplug(self) -> dict[str, Any]: ...
     async def set_target_soc(self, target: float) -> dict[str, Any]: ...
     async def set_auto_stop(self, enabled: bool) -> dict[str, Any]: ...
+    async def set_auto_cycle(self, enabled: bool) -> dict[str, Any]: ...
 
 
 CAR_HTML = """<!DOCTYPE html>
@@ -505,6 +506,7 @@ class CarDashboard:
             "connector_id": None,
             "charger_url": None,
             "auto_stop_on_target": True,
+            "auto_cycle": False,
         }
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
         self._runner: web.AppRunner | None = None
@@ -595,6 +597,11 @@ class CarDashboard:
                 if not isinstance(enabled, bool):
                     return _err(400, "enabled must be a boolean")
                 result = await actions.set_auto_stop(enabled)
+            elif name == "auto-cycle":
+                enabled = body.get("enabled")
+                if not isinstance(enabled, bool):
+                    return _err(400, "enabled must be a boolean")
+                result = await actions.set_auto_cycle(enabled)
             else:
                 return _err(404, "unknown action")
         except CarActionError as exc:
@@ -606,7 +613,7 @@ class CarDashboard:
         app.router.add_get("/", self._index)
         app.router.add_get("/api/state", self._state)
         app.router.add_get("/api/stream", self._stream)
-        for name in ("plug", "authorize", "start", "stop", "unplug", "target", "auto-stop"):
+        for name in ("plug", "authorize", "start", "stop", "unplug", "target", "auto-stop", "auto-cycle"):
             app.router.add_post(f"/api/{name}",
                                 lambda req, n=name: self._act(req, n))
         # Backend log viewer.

@@ -56,6 +56,14 @@ class ChargerConfig:
     model: str = field(default_factory=lambda: _env("CP_MODEL", "Virt-DC-120-Dual"))
     serial_number: str = field(default_factory=lambda: _env("CP_SERIAL", "SN-EVSIM-0001"))
     firmware_version: str = field(default_factory=lambda: _env("CP_FIRMWARE", "1.0.0"))
+    charge_box_serial_number: str = field(default_factory=lambda: _env("CP_CB_SERIAL", ""))
+    meter_type:               str = field(default_factory=lambda: _env("CP_METER_TYPE", ""))
+    meter_serial_number:      str = field(default_factory=lambda: _env("CP_METER_SERIAL", ""))
+    iccid:                    str = field(default_factory=lambda: _env("CP_ICCID", ""))
+    imsi:                     str = field(default_factory=lambda: _env("CP_IMSI", ""))
+    description:              str = field(default_factory=lambda: _env("CP_DESCRIPTION", ""))
+    temp_ambient_c:  float = field(default_factory=lambda: _env_float("CP_TEMP_AMBIENT",  28.0))
+    temp_derating_c: float = field(default_factory=lambda: _env_float("CP_TEMP_DERATING", 55.0))
 
     # 120 kW dual-gun CCS2: two connectors, each capable of 120 kW,
     # but the station's total power is also 120 kW — so when both
@@ -133,6 +141,14 @@ def parse_args(argv: list[str] | None = None) -> ChargerConfig:
     p.add_argument("--model", default=defaults.model)
     p.add_argument("--serial-number", default=defaults.serial_number)
     p.add_argument("--firmware-version", default=defaults.firmware_version)
+    p.add_argument("--charge-box-serial-number", default=defaults.charge_box_serial_number)
+    p.add_argument("--meter-type", default=defaults.meter_type)
+    p.add_argument("--meter-serial-number", default=defaults.meter_serial_number)
+    p.add_argument("--iccid", default=defaults.iccid)
+    p.add_argument("--imsi", default=defaults.imsi)
+    p.add_argument("--description", default=defaults.description)
+    p.add_argument("--temp-ambient-c", type=float, default=defaults.temp_ambient_c, dest="temp_ambient_c")
+    p.add_argument("--temp-derating-c", type=float, default=defaults.temp_derating_c, dest="temp_derating_c")
     p.add_argument("--connector-count", type=int, default=defaults.connector_count)
     p.add_argument("--connector-type", default=defaults.connector_type, choices=[CONN_CCS2, CONN_TYPE2, CONN_CHADEMO])
     p.add_argument("--max-power-kw", type=float, default=defaults.max_power_kw,

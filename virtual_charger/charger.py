@@ -174,12 +174,25 @@ class VirtualCharger(Cp):
     # ------------------------------------------------------------------
 
     async def _send_boot_notification(self) -> None:
-        req = call.BootNotification(
-            charge_point_model=self.cfg.model,
-            charge_point_vendor=self.cfg.vendor,
-            charge_point_serial_number=self.cfg.serial_number,
-            firmware_version=self.cfg.firmware_version,
-        )
+        boot_kwargs: dict[str, Any] = {
+            "charge_point_model": self.cfg.model,
+            "charge_point_vendor": self.cfg.vendor,
+        }
+        if self.cfg.serial_number:
+            boot_kwargs["charge_point_serial_number"] = self.cfg.serial_number
+        if self.cfg.firmware_version:
+            boot_kwargs["firmware_version"] = self.cfg.firmware_version
+        if self.cfg.charge_box_serial_number:
+            boot_kwargs["charge_box_serial_number"] = self.cfg.charge_box_serial_number
+        if self.cfg.iccid:
+            boot_kwargs["iccid"] = self.cfg.iccid
+        if self.cfg.imsi:
+            boot_kwargs["imsi"] = self.cfg.imsi
+        if self.cfg.meter_type:
+            boot_kwargs["meter_type"] = self.cfg.meter_type
+        if self.cfg.meter_serial_number:
+            boot_kwargs["meter_serial_number"] = self.cfg.meter_serial_number
+        req = call.BootNotification(**boot_kwargs)
         try:
             resp = await self.call(req)
         except Exception:
@@ -243,12 +256,36 @@ class VirtualCharger(Cp):
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
+    def _connector_temp_c(self, connector: Connector) -> float:
+        """Thermal model: ambient + load-proportional rise + small gaussian noise."""
+        load = connector.current_delivery_kw / max(self.cfg.max_power_kw, 1.0)
+        rise = load * 32.0
+        jitter = random.gauss(0, 0.5)
+        temp = self.cfg.temp_ambient_c + rise + jitter
+        return round(max(self.cfg.temp_ambient_c, min(temp, self.cfg.temp_derating_c + 10)), 1)
+
+    def _realistic_voltage_v(self, connector: Connector) -> float:
+        """SoC-dependent pack voltage with ±2% noise."""
+        soc = (connector.car.soc_percent if connector.car and connector.car.soc_percent is not None else 50.0)
+        base = self.cfg.voltage
+        if self.cfg.is_dc():
+            # 400V pack: ~350V at 0% SoC, ~420V at 100%
+            soc_factor = 0.875 + 0.125 * (soc / 100.0)
+            base = base * soc_factor
+        noise = random.uniform(-0.02, 0.02) * base
+        return round(base + noise, 1)
+
     async def _send_meter_values(self, connector: Connector) -> None:
         if connector.transaction_id is None:
             return
         sample = connector.meter.sample(
             soc_percent=connector.car.soc_percent if connector.car else None
         )
+        voltage_v = self._realistic_voltage_v(connector)
+        temp_c = self._connector_temp_c(connector)
+        offered_kw = connector.deliverable_power_kw()
+        current_offered_a = (offered_kw * 1000.0 / max(voltage_v, 1.0))
+
         sampled_value: list[dict[str, Any]] = [
             {
                 "value": f"{sample.energy_wh:.2f}",
@@ -265,7 +302,7 @@ class VirtualCharger(Cp):
                 "unit": "W",
             },
             {
-                "value": f"{sample.voltage_v:.1f}",
+                "value": f"{voltage_v:.1f}",
                 "context": "Sample.Periodic",
                 "format": "Raw",
                 "measurand": "Voltage",
@@ -277,6 +314,20 @@ class VirtualCharger(Cp):
                 "format": "Raw",
                 "measurand": "Current.Import",
                 "unit": "A",
+            },
+            {
+                "value": f"{current_offered_a:.2f}",
+                "context": "Sample.Periodic",
+                "format": "Raw",
+                "measurand": "Current.Offered",
+                "unit": "A",
+            },
+            {
+                "value": f"{temp_c:.1f}",
+                "context": "Sample.Periodic",
+                "format": "Raw",
+                "measurand": "Temperature",
+                "unit": "Celsius",
             },
         ]
         if sample.soc_percent is not None:
@@ -666,7 +717,14 @@ class VirtualCharger(Cp):
             "charge_point_id": self.cfg.charge_point_id,
             "vendor": self.cfg.vendor,
             "model": self.cfg.model,
+            "serial_number": self.cfg.serial_number,
+            "charge_box_serial_number": self.cfg.charge_box_serial_number,
             "firmware_version": self.cfg.firmware_version,
+            "meter_type": self.cfg.meter_type,
+            "meter_serial_number": self.cfg.meter_serial_number,
+            "iccid": self.cfg.iccid,
+            "imsi": self.cfg.imsi,
+            "description": self.cfg.description,
             "cpms_url": self.cfg.cpms_url,
             "connector_count": self.cfg.connector_count,
             "connector_type": self.cfg.connector_type,
@@ -675,6 +733,7 @@ class VirtualCharger(Cp):
             "station_max_kw": self.cfg.station_max_kw,
             "voltage": self.cfg.voltage,
             "phases": self.cfg.phases,
+            "temp_ambient_c": self.cfg.temp_ambient_c,
             "ocpp_version": "1.6J",
         }
 
@@ -683,6 +742,12 @@ class VirtualCharger(Cp):
         sample = connector.meter.sample(
             soc_percent=connector.car.soc_percent if connector.car else None,
         )
+        temp_c = (self._connector_temp_c(connector)
+                  if connector.current_delivery_kw > 0
+                  else self.cfg.temp_ambient_c)
+        voltage_v = (self._realistic_voltage_v(connector)
+                     if connector.current_delivery_kw > 0
+                     else self.cfg.voltage)
         return {
             "connector_id": connector_id,
             "status": connector.status.value,
@@ -690,9 +755,10 @@ class VirtualCharger(Cp):
             "delivering_kw": connector.deliverable_power_kw(),
             "energy_wh": sample.energy_wh,
             "power_w": sample.power_w,
-            "voltage_v": sample.voltage_v,
+            "voltage_v": voltage_v,
             "current_a": sample.current_a,
             "soc_percent": sample.soc_percent,
+            "temperature_c": temp_c,
             "id_tag": connector.car.id_tag if connector.car else None,
             "profile_limit_kw": connector.profile_limit_kw,
             "error_code": connector.error_code,
@@ -849,7 +915,10 @@ class VirtualCharger(Cp):
 # --- top-level runner ------------------------------------------------------
 
 
-async def connect_and_run(cfg: ChargerConfig) -> None:
+async def connect_and_run(
+    cfg: ChargerConfig,
+    charger_registry: list[dict] | None = None,
+) -> None:
     """Open the OCPP WebSocket, start the cable API, and run the charger."""
     url = cfg.ws_url()
     logger.info("connecting OCPP to %s as %s", url, cfg.charge_point_id)
@@ -861,7 +930,12 @@ async def connect_and_run(cfg: ChargerConfig) -> None:
         ping_timeout=20,
     ) as ws:
         cp = VirtualCharger(cfg, ws)
-        runner = await car_link.serve(cp, host=cfg.car_api_host, port=cfg.car_api_port)
+        runner = await car_link.serve(
+            cp,
+            host=cfg.car_api_host,
+            port=cfg.car_api_port,
+            charger_registry=charger_registry,
+        )
         try:
             await cp.run()
         finally:

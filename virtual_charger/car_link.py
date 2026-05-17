@@ -209,7 +209,7 @@ def _make_handlers(link: ChargerLink) -> dict[str, Callable[[web.Request], Await
     }
 
 
-def build_app(link: ChargerLink) -> web.Application:
+def build_app(link: ChargerLink, charger_registry: list[dict] | None = None) -> web.Application:
     app = web.Application()
     h = _make_handlers(link)
     app.router.add_post("/v1/plug", h["plug"])
@@ -223,6 +223,13 @@ def build_app(link: ChargerLink) -> web.Application:
     app.router.add_get("/v1/station", h["station"])
     app.router.add_get("/", h["dashboard"])
     app.router.add_get("/dashboard", h["dashboard"])
+    if charger_registry is not None:
+        _registry = charger_registry
+
+        async def chargers_list(request: web.Request) -> web.Response:
+            return web.json_response(_registry)
+
+        app.router.add_get("/v1/chargers", chargers_list)
     # Backend log viewer — uses the global LogBuffer installed by the
     # service's __main__. If nothing installed it yet, install() returns
     # a fresh empty buffer so the page still renders.
@@ -232,9 +239,14 @@ def build_app(link: ChargerLink) -> web.Application:
     return app
 
 
-async def serve(link: ChargerLink, host: str, port: int) -> web.AppRunner:
+async def serve(
+    link: ChargerLink,
+    host: str,
+    port: int,
+    charger_registry: list[dict] | None = None,
+) -> web.AppRunner:
     """Start the cable API and return the runner so callers can `cleanup()`."""
-    app = build_app(link)
+    app = build_app(link, charger_registry=charger_registry)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, host=host, port=port)

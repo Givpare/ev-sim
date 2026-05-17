@@ -56,6 +56,10 @@ class CarConfig:
     # When True, dashboard's "Stop on target" toggle is on by default.
     auto_stop_on_target: bool = True
 
+    # When True, car automatically cycles: plug→authorize→start→wait→stop→unplug→pause→repeat
+    auto_cycle: bool = False
+    cycle_pause_s: float = 30.0
+
     def validate(self) -> None:
         if self.battery_kwh <= 0:
             raise ValueError("battery_kwh must be > 0")
@@ -104,12 +108,13 @@ class VirtualCar:
         self._last_id_tag: str = cfg.id_tag
         self._target_soc: float = cfg.target_soc
         self._auto_stop_on_target: bool = cfg.auto_stop_on_target
+        self._auto_cycling: bool = cfg.auto_cycle
         self._poll_task: asyncio.Task[None] | None = None
         self._last_print_at: float = 0.0
         self._ema_power_kw: float = 0.0
         self._action_lock = asyncio.Lock()  # serialize button-driven actions
         self.dashboard = CarDashboard(actions=self)
-        self._refresh_dashboard(state_text="Idle — ready to plug in")
+        self._refresh_dashboard(state_text="Idle — ready to plug in", auto_cycle=self._auto_cycling)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -134,6 +139,9 @@ class VirtualCar:
                 return 2
             logger.info("virtual car ready — open http://%s:%s/ to operate",
                         self.cfg.dashboard_host, self.cfg.dashboard_port)
+            if self.cfg.auto_cycle:
+                logger.info("auto-cycle enabled — will loop automatically")
+                asyncio.create_task(self._auto_cycle_loop(), name="auto-cycle")
             await self._stop.wait()
             return 0
         finally:
@@ -307,6 +315,13 @@ class VirtualCar:
         self._refresh_dashboard(auto_stop_on_target=self._auto_stop_on_target)
         return {"ok": True, "auto_stop_on_target": self._auto_stop_on_target}
 
+    async def set_auto_cycle(self, enabled: bool) -> dict[str, Any]:
+        self._auto_cycling = bool(enabled)
+        self._refresh_dashboard(auto_cycle=self._auto_cycling)
+        if enabled and not any(t.get_name() == "auto-cycle" for t in asyncio.all_tasks()):
+            asyncio.create_task(self._auto_cycle_loop(), name="auto-cycle")
+        return {"ok": True, "auto_cycle": self._auto_cycling}
+
     # ------------------------------------------------------------------
     # Background poll loop
     # ------------------------------------------------------------------
@@ -384,6 +399,81 @@ class VirtualCar:
         try:
             await self.stop_charging(reason="Local")
         except CarActionError:
+            pass
+
+    async def _auto_cycle_loop(self) -> None:
+        """Automatically cycle: plug→authorize→start→(wait for target)→unplug→pause→repeat."""
+        await asyncio.sleep(3)  # let the charger finish boot
+        try:
+            while not self._stop.is_set() and self._auto_cycling:
+                # Reset battery to start_soc
+                self.battery = Battery(
+                    capacity_kwh=self.cfg.battery_kwh,
+                    soc_percent=self.cfg.start_soc,
+                    max_ac_kw=self.cfg.max_ac_kw,
+                    max_dc_kw=self.cfg.max_dc_kw,
+                )
+                self._target_soc = self.cfg.target_soc
+                self._auto_stop_on_target = True
+                self._refresh_dashboard(
+                    soc_percent=self.battery.soc_percent,
+                    state_text=f"Auto-cycle: starting new session (SoC {self.cfg.start_soc:.0f}%→{self.cfg.target_soc:.0f}%)",
+                )
+
+                # Plug
+                try:
+                    await self.plug()
+                except CarActionError as exc:
+                    logger.warning("auto-cycle plug failed: %s — retrying in 10s", exc)
+                    await asyncio.sleep(10)
+                    continue
+
+                # Authorize
+                await asyncio.sleep(1.5)
+                try:
+                    await self.authorize()
+                except CarActionError as exc:
+                    logger.warning("auto-cycle authorize failed: %s", exc)
+                    await self._safe_stop_and_unplug("AutoCycle")
+                    await asyncio.sleep(10)
+                    continue
+
+                # Start
+                await asyncio.sleep(1.0)
+                try:
+                    await self.start()
+                except CarActionError as exc:
+                    logger.warning("auto-cycle start failed: %s", exc)
+                    await self._safe_stop_and_unplug("AutoCycle")
+                    await asyncio.sleep(10)
+                    continue
+
+                # Wait for charging to finish (auto-stop or remote stop)
+                while not self._stop.is_set() and self._phase == _Phase.CHARGING:
+                    await asyncio.sleep(1)
+
+                if self._stop.is_set():
+                    break
+
+                # Unplug
+                await asyncio.sleep(2)
+                if self._phase != _Phase.IDLE:
+                    try:
+                        await self.unplug()
+                    except CarActionError:
+                        pass
+
+                # Pause between cycles
+                pause = int(self.cfg.cycle_pause_s)
+                logger.info("auto-cycle: session complete — pausing %ds", pause)
+                self._refresh_dashboard(
+                    state_text=f"Auto-cycle: pausing {pause}s before next session",
+                )
+                for _ in range(pause):
+                    if self._stop.is_set():
+                        break
+                    await asyncio.sleep(1)
+        except asyncio.CancelledError:
             pass
 
     # ------------------------------------------------------------------

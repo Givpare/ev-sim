@@ -53,6 +53,11 @@ def parse(argv: list[str]) -> CarConfig:
     p.add_argument("--dashboard-port", type=int, default=_env_int("DASHBOARD_PORT", 9100))
     p.add_argument("--log-dir", default=_env("LOG_DIR", "./logs"),
                    help='Directory for daily JSONL log archives (set "" to disable).')
+    p.add_argument("--auto-cycle", action="store_true",
+                   default=_env("AUTO_CYCLE", "false").lower() in ("1", "true", "yes"),
+                   help="Automatically cycle plug→charge→unplug→pause→repeat.")
+    p.add_argument("--cycle-pause-s", type=float, default=_env_float("CYCLE_PAUSE_S", 30.0),
+                   help="Seconds to wait between auto-cycle sessions.")
     ns = p.parse_args(argv)
     return CarConfig(**vars(ns))
 

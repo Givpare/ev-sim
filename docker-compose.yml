@@ -49,14 +49,17 @@ services:
       LOG_DIR: /app/logs
       CAR_API_HOST: 0.0.0.0
       CAR_API_PORT: "9000"
+      # When set, charger fetches all registered chargepoints from the CSMS
+      # REST API and runs one VirtualCharger per chargepoint (multi-charger mode).
+      CSMS_API_URL: ${CSMS_API_URL:-http://admin-backend:8000}
     ports:
       # Only published locally; cloudflared tunnels them out.
-      # Change "127.0.0.1:9000" to "9000" if you also want LAN access.
       - "127.0.0.1:9000:9000"
     volumes:
       - charger-logs:/app/logs
     networks:
       - ev-sim
+      - csms_net
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9000/v1/station', timeout=2).status==200 else 1)"]
       interval: 30s
@@ -122,6 +125,9 @@ services:
 networks:
   ev-sim:
     driver: bridge
+  csms_net:
+    external: true
+    name: csms_csms_net
 
 volumes:
   charger-logs:
