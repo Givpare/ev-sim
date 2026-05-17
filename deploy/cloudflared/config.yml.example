@@ -1,20 +1,16 @@
-# Cloudflare Tunnel routing for EV Sim.
-#
-# Replace YOUR-TUNNEL-ID with the UUID printed by `cloudflared tunnel create`,
-# and replace the hostnames with whatever you've added in Cloudflare DNS.
-# Both DNS records must be CNAMEs pointing to <TUNNEL-ID>.cfargotunnel.com.
+# Cloudflare Tunnel routing for multi-instance EV Sim.
+# Replace YOUR-TUNNEL-ID + hostnames before using.
 
 tunnel: YOUR-TUNNEL-ID
 credentials-file: /etc/cloudflared/credentials/YOUR-TUNNEL-ID.json
 
 ingress:
-  # Charger kiosk dashboard + cable API
-  - hostname: charger.your-domain.com
-    service: http://charger:9000
-
-  # Car companion app
-  - hostname: car.your-domain.com
-    service: http://car:9100
-
-  # Catch-all (required) — anything else returns 404
+  - hostname: charger1.your-domain.com
+    service: http://charger-1:9000
+  - hostname: charger2.your-domain.com
+    service: http://charger-2:9000
+  - hostname: car1.your-domain.com
+    service: http://car-1:9100
+  - hostname: car2.your-domain.com
+    service: http://car-2:9100
   - service: http_status:404

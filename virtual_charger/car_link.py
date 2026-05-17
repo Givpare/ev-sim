@@ -47,6 +47,9 @@ class ChargerLink(Protocol):
     async def car_update(self, connector_id: int, *, soc_percent: float | None, requested_kw: float) -> dict[str, Any]: ...
     def status_snapshot(self, connector_id: int) -> dict[str, Any]: ...
     def station_info(self) -> dict[str, Any]: ...
+    # Optional — only implemented by ChargerSupervisor (for /api/settings).
+    def status(self) -> dict[str, Any]: ...
+    async def reconnect(self) -> None: ...
 
 
 # --- request helpers -------------------------------------------------------
@@ -155,6 +158,57 @@ def _make_handlers(link: ChargerLink) -> dict[str, Callable[[web.Request], Await
     async def station(request: web.Request) -> web.Response:
         return web.json_response(link.station_info())
 
+    async def settings_get(request: web.Request) -> web.Response:
+        if not hasattr(link, "status"):
+            return _json_error(503, "settings not available")
+        return web.json_response(link.status())
+
+    async def settings_post(request: web.Request) -> web.Response:
+        from . import settings as _settings
+        if not hasattr(link, "reconnect"):
+            return _json_error(503, "settings not editable in this build")
+        body = await _read_json(request)
+        if not isinstance(body, dict):
+            return _json_error(400, "body must be a JSON object")
+        # Coerce numeric strings -> numbers for convenience.
+        for k in ("connector_count", "meter_interval_s", "heartbeat_interval_s"):
+            if k in body and isinstance(body[k], str) and body[k].isdigit():
+                body[k] = int(body[k])
+        for k in ("max_power_kw", "station_max_kw", "voltage"):
+            if k in body and isinstance(body[k], str):
+                try:
+                    body[k] = float(body[k])
+                except ValueError:
+                    pass
+        errs = _settings.validate_partial(body)
+        if errs:
+            return _json_error(400, "; ".join(errs))
+        cfg = getattr(link, "cfg", None)
+        if cfg is None:
+            return _json_error(500, "supervisor has no cfg attribute")
+        changed = _settings.apply(cfg, body)
+        # Persist (so changes survive container restart).
+        try:
+            import os
+            from pathlib import Path
+            data_dir = Path(os.environ.get("DATA_DIR", "/app/data"))
+            _settings.save(data_dir / "settings.json", {f: getattr(cfg, f) for f in _settings.EDITABLE_FIELDS if hasattr(cfg, f)})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not persist settings: %s", exc)
+        # If any field that affects the OCPP connection changed, reconnect.
+        reconnect_fields = {
+            "cpms_url", "charge_point_id", "vendor", "model",
+            "serial_number", "firmware_version",
+            "connector_count", "connector_type",
+            "max_power_kw", "station_max_kw", "voltage",
+        }
+        needs_reconnect = bool(reconnect_fields & set(changed))
+        if needs_reconnect:
+            asyncio.create_task(link.reconnect(), name="settings-reconnect")
+        return web.json_response({
+            "ok": True, "changed": changed, "reconnecting": needs_reconnect,
+        })
+
     async def dashboard(request: web.Request) -> web.Response:
         return web.Response(text=DASHBOARD_HTML, content_type="text/html")
 
@@ -205,6 +259,8 @@ def _make_handlers(link: ChargerLink) -> dict[str, Callable[[web.Request], Await
         "status": status,
         "stream": stream,
         "station": station,
+        "settings_get": settings_get,
+        "settings_post": settings_post,
         "dashboard": dashboard,
     }
 
@@ -221,6 +277,8 @@ def build_app(link: ChargerLink) -> web.Application:
     app.router.add_get("/v1/status/{cid}", h["status"])
     app.router.add_get("/v1/stream/{cid}", h["stream"])
     app.router.add_get("/v1/station", h["station"])
+    app.router.add_get("/v1/settings", h["settings_get"])
+    app.router.add_post("/v1/settings", h["settings_post"])
     app.router.add_get("/", h["dashboard"])
     app.router.add_get("/dashboard", h["dashboard"])
     # Backend log viewer — uses the global LogBuffer installed by the

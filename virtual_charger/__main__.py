@@ -7,7 +7,9 @@ import logging
 import signal
 import sys
 
+from pathlib import Path
 from . import logs as _logs
+from . import settings as _settings
 from .charger import connect_and_run
 from .config import parse_args
 
@@ -28,6 +30,15 @@ def _configure_logging(level: str, log_dir: str | None = None) -> None:
 async def main_async() -> int:
     cfg = parse_args(sys.argv[1:])
     _configure_logging(cfg.log_level, getattr(cfg, "log_dir", None))
+    # Overlay persisted settings.json (if any) on top of env/CLI defaults.
+    import os
+    data_dir = Path(os.environ.get("DATA_DIR", "/app/data"))
+    overrides = _settings.load(data_dir / "settings.json")
+    if overrides:
+        changed = _settings.apply(cfg, overrides)
+        if changed:
+            log = logging.getLogger("virtual_charger")
+            log.info("loaded persisted settings: %s", ", ".join(changed))
     log = logging.getLogger("virtual_charger")
 
     stop = asyncio.Event()

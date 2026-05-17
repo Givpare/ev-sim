@@ -23,11 +23,12 @@ COPY virtual_charger /app/virtual_charger
 COPY virtual_car /app/virtual_car
 
 # Persist daily log archives.
-RUN mkdir -p /app/logs && chown -R evsim:evsim /app
+RUN mkdir -p /app/logs /app/data && chown -R evsim:evsim /app
 USER evsim
 
 # Sensible defaults; docker-compose overrides these.
-ENV LOG_DIR=/app/logs
+ENV LOG_DIR=/app/logs \
+    DATA_DIR=/app/data
 
 # Charger ports: 9000 (cable API + dashboard).
 # Car port: 9100 (dashboard).

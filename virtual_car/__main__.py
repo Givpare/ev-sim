@@ -53,8 +53,16 @@ def parse(argv: list[str]) -> CarConfig:
     p.add_argument("--dashboard-port", type=int, default=_env_int("DASHBOARD_PORT", 9100))
     p.add_argument("--log-dir", default=_env("LOG_DIR", "./logs"),
                    help='Directory for daily JSONL log archives (set "" to disable).')
+    p.add_argument("--known-chargers", default=_env("KNOWN_CHARGERS", ""),
+                   help='Comma-separated list of charger base URLs for dashboard dropdown.')
+    p.add_argument("--default-charger", default=_env("DEFAULT_CHARGER", ""),
+                   help='Charger URL to start linked to (overrides --charger-url at boot).')
     ns = p.parse_args(argv)
-    return CarConfig(**vars(ns))
+    if ns.default_charger:
+        ns.charger_url = ns.default_charger
+    # default_charger isn't a CarConfig field — strip before passing.
+    kwargs = {k: v for k, v in vars(ns).items() if k != "default_charger"}
+    return CarConfig(**kwargs)
 
 
 def _configure_logging(level: str, log_dir: str | None = None) -> None:

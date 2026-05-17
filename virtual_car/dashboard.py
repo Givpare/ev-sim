@@ -263,6 +263,27 @@ CAR_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="actions">
+      <h3>Charger</h3>
+      <div class="btn-row">
+        <label style="flex:1; min-width:240px; display:flex; flex-direction:column; gap:6px">
+          <span style="font-size:10px; color:var(--muted); letter-spacing:1.5px">STATION</span>
+          <select id="charger-select" style="background:var(--panel-2); border:1px solid var(--line); border-radius:8px; padding:10px 12px; color:var(--text); font:inherit; font-size:13px; outline:none">
+            <option value="">— Loading available chargers…</option>
+          </select>
+        </label>
+        <label style="display:flex; flex-direction:column; gap:6px">
+          <span style="font-size:10px; color:var(--muted); letter-spacing:1.5px">CONNECTOR</span>
+          <select id="connector-select" style="background:var(--panel-2); border:1px solid var(--line); border-radius:8px; padding:10px 12px; color:var(--text); font:inherit; font-size:13px; outline:none; min-width:120px">
+            <option value="">—</option>
+          </select>
+        </label>
+        <button class="btn" id="btn-link" style="align-self:end">Link</button>
+        <button class="btn" id="btn-refresh-chargers" style="align-self:end; min-width:auto; padding:10px 14px">⟳</button>
+      </div>
+      <div style="font-size:11px; color:var(--muted); margin-top:8px" id="charger-meta">—</div>
+    </div>
+
+    <div class="actions">
       <h3>Charging Session</h3>
       <div class="btn-row">
         <button class="btn primary" id="btn-plug" disabled>Plug In</button>
@@ -402,6 +423,12 @@ CAR_HTML = """<!DOCTYPE html>
     if (document.activeElement !== $("target-soc-in")) $("target-soc-in").value = Math.round(tgt);
     $("auto-stop").classList.toggle("on", !!s.auto_stop_on_target);
 
+    window._lastSnap = s;
+    // Link/charger-select disabled while plugged in.
+    const idle = (s.phase || "idle") === "idle";
+    $("btn-link").disabled = !idle;
+    $("charger-select").disabled = !idle;
+    $("connector-select").disabled = !idle;
     setButtons(phase);
   }
 
@@ -418,6 +445,82 @@ CAR_HTML = """<!DOCTYPE html>
   }
 
   // Wire buttons
+  let knownChargers = [];
+
+  async function refreshChargers() {
+    try {
+      const r = await fetch("/api/discover");
+      const j = await r.json();
+      knownChargers = j.chargers || [];
+      const sel = $("charger-select");
+      sel.innerHTML = "";
+      if (knownChargers.length === 0) {
+        sel.innerHTML = `<option value="">No known chargers (set KNOWN_CHARGERS env)</option>`;
+        return;
+      }
+      for (const c of knownChargers) {
+        const label = c.online
+          ? `${c.charge_point_id || c.url} · ${c.model || ""} (${c.station_max_kw || "?"} kW ${c.connector_type || ""})`
+          : `${c.url}  ⚠ offline (${c.error || "unreachable"})`;
+        const opt = document.createElement("option");
+        opt.value = c.url;
+        opt.textContent = label;
+        opt.disabled = !c.online;
+        sel.appendChild(opt);
+      }
+      // Preselect the charger we're currently linked to, if known.
+      const currentUrl = (window._lastSnap && window._lastSnap.charger_url) || "";
+      if (currentUrl && knownChargers.some(c => c.url === currentUrl)) {
+        sel.value = currentUrl;
+      } else if (knownChargers.find(c => c.online)) {
+        sel.value = knownChargers.find(c => c.online).url;
+      }
+      populateConnectors();
+    } catch (e) { console.error(e); }
+  }
+
+  function populateConnectors() {
+    const sel = $("charger-select");
+    const csel = $("connector-select");
+    const meta = $("charger-meta");
+    const chosen = knownChargers.find(c => c.url === sel.value);
+    csel.innerHTML = "";
+    if (!chosen || !chosen.online) {
+      csel.innerHTML = `<option value="">—</option>`;
+      meta.textContent = chosen?.error ? `Charger offline: ${chosen.error}` : "—";
+      return;
+    }
+    for (const cid of chosen.connectors || []) {
+      const o = document.createElement("option");
+      o.value = String(cid);
+      o.textContent = `Gun ${cid}`;
+      csel.appendChild(o);
+    }
+    // Preselect current connector if relevant.
+    if (window._lastSnap && window._lastSnap.connector_id) {
+      csel.value = String(window._lastSnap.connector_id);
+    }
+    meta.textContent =
+      `${chosen.vendor || ""} ${chosen.model || ""} · ${chosen.station_max_kw} kW ` +
+      `(${chosen.connector_type}) · ${(chosen.connectors||[]).length} gun(s)`;
+  }
+
+  $("charger-select").addEventListener("change", populateConnectors);
+  $("btn-refresh-chargers").addEventListener("click", refreshChargers);
+  $("btn-link").addEventListener("click", async () => {
+    const url = $("charger-select").value;
+    const cid = parseInt($("connector-select").value, 10);
+    if (!url || !cid) { toast("Pick a charger and connector first", "warn"); return; }
+    try {
+      await call("/api/set-charger", { charger_url: url, connector_id: cid });
+      toast(`Linked to ${url} gun ${cid}`);
+    } catch (e) { toast(e.message, "err"); }
+  });
+
+  // Refresh chargers on load + every 10s while idle.
+  refreshChargers();
+  setInterval(() => { if (!window._lastSnap || window._lastSnap.phase === "idle") refreshChargers(); }, 10000);
+
   $("btn-plug").addEventListener("click", async () => {
     try { await call("/api/plug"); toast("Cable connected"); }
     catch (e) { toast(e.message, "err"); }
@@ -595,20 +698,61 @@ class CarDashboard:
                 if not isinstance(enabled, bool):
                     return _err(400, "enabled must be a boolean")
                 result = await actions.set_auto_stop(enabled)
+            elif name == "set-charger":
+                url = body.get("charger_url")
+                cid = body.get("connector_id")
+                if not isinstance(url, str):
+                    return _err(400, "charger_url must be string")
+                if not isinstance(cid, int):
+                    return _err(400, "connector_id must be int")
+                result = await actions.set_charger(url, cid)
             else:
                 return _err(404, "unknown action")
         except CarActionError as exc:
             return _err(409, str(exc))
         return web.json_response(result)
 
+    async def _discover(self, request: web.Request) -> web.Response:
+        """Probe each KNOWN_CHARGERS URL for its /v1/station info."""
+        import os
+        import httpx
+        urls_raw = os.environ.get("KNOWN_CHARGERS", "").strip()
+        if not urls_raw:
+            return web.json_response({"chargers": []})
+        urls = [u.strip().rstrip("/") for u in urls_raw.split(",") if u.strip()]
+        out: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False, mounts={}, proxy=None) as c:
+            for u in urls:
+                try:
+                    r = await c.get(f"{u}/v1/station")
+                    if r.status_code == 200:
+                        info = r.json()
+                        out.append({
+                            "url": u,
+                            "online": True,
+                            "charge_point_id": info.get("charge_point_id"),
+                            "vendor": info.get("vendor"),
+                            "model": info.get("model"),
+                            "connector_type": info.get("connector_type"),
+                            "connectors": info.get("connectors", []),
+                            "max_power_kw": info.get("max_power_kw"),
+                            "station_max_kw": info.get("station_max_kw"),
+                        })
+                    else:
+                        out.append({"url": u, "online": False, "error": f"HTTP {r.status_code}"})
+                except Exception as exc:  # noqa: BLE001
+                    out.append({"url": u, "online": False, "error": f"{type(exc).__name__}"})
+        return web.json_response({"chargers": out})
+
     def _build_app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/", self._index)
         app.router.add_get("/api/state", self._state)
         app.router.add_get("/api/stream", self._stream)
-        for name in ("plug", "authorize", "start", "stop", "unplug", "target", "auto-stop"):
+        for name in ("plug", "authorize", "start", "stop", "unplug", "target", "auto-stop", "set-charger"):
             app.router.add_post(f"/api/{name}",
                                 lambda req, n=name: self._act(req, n))
+        app.router.add_get("/api/discover", self._discover)
         # Backend log viewer.
         _logs_mod.register_routes(
             app, _logs_mod.install(), service_name="EV Car", base_path=""

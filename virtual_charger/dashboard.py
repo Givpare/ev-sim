@@ -198,6 +198,76 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <section class="guns" id="guns"></section>
 
+  <section class="station-bar" style="margin-top:24px">
+    <details>
+      <summary style="cursor:pointer; user-select:none; display:flex; align-items:center; gap:10px">
+        <span style="font-size:11px; color:var(--muted); letter-spacing:2px; text-transform:uppercase">⚙ OCPP Settings</span>
+        <span style="margin-left:auto" id="ocpp-status-pill"></span>
+      </summary>
+      <form id="settings-form" style="margin-top:14px; display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px">
+        <label>CPMS URL (ws:// or wss://)
+          <input name="cpms_url" type="text" required>
+        </label>
+        <label>Charge Point ID
+          <input name="charge_point_id" type="text" required>
+        </label>
+        <label>Vendor
+          <input name="vendor" type="text">
+        </label>
+        <label>Model (≤ 20 chars)
+          <input name="model" type="text" maxlength="20">
+        </label>
+        <label>Firmware version
+          <input name="firmware_version" type="text">
+        </label>
+        <label>Serial number
+          <input name="serial_number" type="text">
+        </label>
+        <label>Connector count
+          <input name="connector_count" type="number" min="1" max="8">
+        </label>
+        <label>Connector type
+          <select name="connector_type">
+            <option value="CCS2">CCS2 (DC)</option>
+            <option value="Type2">Type2 (AC)</option>
+            <option value="CHAdeMO">CHAdeMO (DC)</option>
+          </select>
+        </label>
+        <label>Per-connector max (kW)
+          <input name="max_power_kw" type="number" step="0.1" min="1">
+        </label>
+        <label>Station total max (kW)
+          <input name="station_max_kw" type="number" step="0.1" min="1">
+        </label>
+        <label>Voltage (V)
+          <input name="voltage" type="number" step="1" min="100">
+        </label>
+        <label>MeterValues interval (s)
+          <input name="meter_interval_s" type="number" min="1">
+        </label>
+        <label>Heartbeat interval (s)
+          <input name="heartbeat_interval_s" type="number" min="1">
+        </label>
+        <label style="display:flex; align-items:center; gap:10px">
+          <input name="accept_any_id_tag" type="checkbox">
+          <span>Accept any id_tag (dev only)</span>
+        </label>
+        <div style="grid-column:1/-1; display:flex; gap:10px; align-items:center">
+          <button type="submit" id="save-settings" style="background:linear-gradient(135deg, var(--accent-2), var(--accent)); color:#0a0e14; border:none; padding:12px 22px; border-radius:10px; font:inherit; font-weight:700; text-transform:uppercase; letter-spacing:1.5px; font-size:12px; cursor:pointer">Save &amp; Reconnect</button>
+          <span id="save-status" style="font-size:11px; color:var(--muted)"></span>
+        </div>
+      </form>
+    </details>
+    <style>
+      #settings-form label { display:flex; flex-direction:column; gap:6px; font-size:11px; color:var(--muted); letter-spacing:1px; text-transform:uppercase }
+      #settings-form input, #settings-form select { background: var(--panel-2); border:1px solid var(--line); border-radius:6px; padding:8px 10px; color:var(--text); font:inherit; font-size:13px; outline:none }
+      #settings-form input:focus, #settings-form select:focus { border-color: var(--accent) }
+      #ocpp-status-pill { font-size:10px; padding:2px 10px; border-radius:6px; letter-spacing:1.5px; font-weight:700 }
+      #ocpp-status-pill.connected { background:rgba(0,212,170,0.15); color:var(--accent) }
+      #ocpp-status-pill.disconnected { background:rgba(255,93,93,0.15); color:var(--err) }
+    </style>
+  </section>
+
   <section class="log">
     <h3>Live Event Log</h3>
     <div class="log-list" id="log"><div class="empty">Waiting for events…</div></div>
@@ -363,7 +433,51 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     ws.addEventListener("error", () => ws.close());
   }
 
+  async function loadSettings() {
+    try {
+      const r = await fetch("/v1/settings");
+      if (!r.ok) return;
+      const j = await r.json();
+      const f = document.getElementById("settings-form");
+      for (const [k, v] of Object.entries(j.settings || {})) {
+        const el = f.elements[k];
+        if (!el) continue;
+        if (el.type === "checkbox") el.checked = !!v; else el.value = v ?? "";
+      }
+      const pill = document.getElementById("ocpp-status-pill");
+      pill.className = j.ocpp_connected ? "connected" : "disconnected";
+      pill.textContent = j.ocpp_connected ? "● ONLINE" : "● DISCONNECTED";
+    } catch (e) { console.error(e); }
+  }
+  document.getElementById("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const body = {};
+    for (const el of f.elements) {
+      if (!el.name) continue;
+      if (el.type === "checkbox") body[el.name] = el.checked;
+      else if (el.type === "number") body[el.name] = el.value === "" ? null : Number(el.value);
+      else body[el.name] = el.value;
+      if (body[el.name] === null || body[el.name] === "") delete body[el.name];
+    }
+    const status = document.getElementById("save-status");
+    status.textContent = "Saving…"; status.style.color = "var(--muted)";
+    try {
+      const r = await fetch("/v1/settings", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+      const j = await r.json();
+      if (!r.ok) { status.textContent = "✗ " + (j.error || ("HTTP "+r.status)); status.style.color = "var(--err)"; return; }
+      status.textContent = j.reconnecting
+        ? `✓ Saved, reconnecting to CPMS (${j.changed.join(", ")})`
+        : `✓ Saved (${j.changed.join(", ") || "no change"})`;
+      status.style.color = "var(--accent)";
+      setTimeout(loadSettings, 1500);
+    } catch (e) {
+      status.textContent = "✗ " + e.message; status.style.color = "var(--err)";
+    }
+  });
   loadStation();
+  loadSettings();
+  setInterval(loadSettings, 5000);
 </script>
 </body>
 </html>

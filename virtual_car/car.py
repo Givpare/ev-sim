@@ -38,6 +38,10 @@ class CarConfig:
     charger_url: str = "http://localhost:9000"
     id_tag: str = "RFID001"
     connector_id: int = 1
+    # Comma-separated list of base URLs the dashboard discovers and
+    # offers in the "Charger" dropdown. The car can switch between
+    # them before plugging in.
+    known_chargers: str = ""
 
     battery_kwh: float = 60.0
     start_soc: float = 25.0
@@ -294,6 +298,37 @@ class VirtualCar:
                 eta_s=None,
             )
             return {"ok": True, "phase": self._phase}
+
+    async def set_charger(self, charger_url: str, connector_id: int) -> dict[str, Any]:
+        """Switch which charger + connector this car talks to.
+
+        Only allowed while idle (cable not yet plugged in). Caller
+        passes the base URL of the charger (e.g. http://charger-1:9000)
+        and the connector ID on that charger.
+        """
+        async with self._action_lock:
+            if self._phase != _Phase.IDLE:
+                raise CarActionError(f"cannot switch charger while {self._phase}")
+            url = (charger_url or "").strip()
+            if not url.startswith(("http://", "https://")):
+                raise CarActionError("charger_url must be http(s)://")
+            if not isinstance(connector_id, int) or connector_id < 1:
+                raise CarActionError("connector_id must be a positive integer")
+            # Close current client, open one against the new URL.
+            try:
+                if self._client is not None:
+                    await self._client.aclose()
+            except Exception:
+                pass
+            self.cfg.charger_url = url
+            self.cfg.connector_id = connector_id
+            self._client = ChargerClient(url)
+            self._refresh_dashboard(
+                connector_id=connector_id,
+                charger_url=url,
+                state_text=f"Linked to {url} (connector {connector_id})",
+            )
+            return {"ok": True, "charger_url": url, "connector_id": connector_id}
 
     async def set_target_soc(self, target: float) -> dict[str, Any]:
         if not 0 < target <= 100:

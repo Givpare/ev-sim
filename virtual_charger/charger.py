@@ -849,20 +849,194 @@ class VirtualCharger(Cp):
 # --- top-level runner ------------------------------------------------------
 
 
-async def connect_and_run(cfg: ChargerConfig) -> None:
-    """Open the OCPP WebSocket, start the cable API, and run the charger."""
-    url = cfg.ws_url()
-    logger.info("connecting OCPP to %s as %s", url, cfg.charge_point_id)
+class ChargerSupervisor:
+    """Holds a long-running cable API, plus a respawnable OCPP session.
 
-    async with websockets.connect(
-        url,
-        subprotocols=["ocpp1.6"],
-        ping_interval=20,
-        ping_timeout=20,
-    ) as ws:
-        cp = VirtualCharger(cfg, ws)
-        runner = await car_link.serve(cp, host=cfg.car_api_host, port=cfg.car_api_port)
+    The cable API binds once (so the dashboard URL doesn't change when
+    you edit settings). The OCPP session — the WebSocket to the CPMS,
+    the VirtualCharger instance, and all its tasks — can be torn down
+    and recreated by calling `reconnect()`. The dashboard's settings
+    panel uses this to apply CPMS URL / CP ID changes without
+    restarting the container.
+    """
+
+    def __init__(self, cfg: ChargerConfig) -> None:
+        self.cfg = cfg
+        self._cable_runner = None
+        self._session_task: asyncio.Task[None] | None = None
+        self._current_cp: VirtualCharger | None = None
+        self._stop = asyncio.Event()
+        self._supervisor_ref: Any = None  # back-reference set by car_link
+
+    # ----- public API used by car_link settings endpoint --------------
+
+    def status(self) -> dict[str, Any]:
+        ws_alive = self._current_cp is not None and not self._stop.is_set()
+        return {
+            "ocpp_connected": ws_alive,
+            "ws_url": self.cfg.ws_url(),
+            "settings": {
+                "cpms_url": self.cfg.cpms_url,
+                "charge_point_id": self.cfg.charge_point_id,
+                "vendor": self.cfg.vendor,
+                "model": self.cfg.model,
+                "serial_number": self.cfg.serial_number,
+                "firmware_version": self.cfg.firmware_version,
+                "connector_count": self.cfg.connector_count,
+                "connector_type": self.cfg.connector_type,
+                "max_power_kw": self.cfg.max_power_kw,
+                "station_max_kw": self.cfg.station_max_kw,
+                "voltage": self.cfg.voltage,
+                "meter_interval_s": self.cfg.meter_interval_s,
+                "heartbeat_interval_s": self.cfg.heartbeat_interval_s,
+                "accept_any_id_tag": self.cfg.accept_any_id_tag,
+            },
+        }
+
+    async def reconnect(self) -> None:
+        """Tear down the current OCPP session and start a fresh one
+        using the latest `self.cfg`."""
+        logger.info("reconnect requested — restarting OCPP session")
+        if self._session_task is not None and not self._session_task.done():
+            if self._current_cp is not None:
+                self._current_cp.stop()
+            self._session_task.cancel()
+            try:
+                await self._session_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._session_task = asyncio.create_task(
+            self._run_session(), name="ocpp-session"
+        )
+
+    # ----- delegate methods so car_link sees a "ChargerLink" ---------
+
+    async def car_plug(self, *args, **kwargs):
+        return await self._require_cp().car_plug(*args, **kwargs)
+
+    async def car_authorize(self, *args, **kwargs):
+        return await self._require_cp().car_authorize(*args, **kwargs)
+
+    async def car_start(self, *args, **kwargs):
+        return await self._require_cp().car_start(*args, **kwargs)
+
+    async def car_stop(self, *args, **kwargs):
+        return await self._require_cp().car_stop(*args, **kwargs)
+
+    async def car_unplug(self, *args, **kwargs):
+        return await self._require_cp().car_unplug(*args, **kwargs)
+
+    async def car_update(self, *args, **kwargs):
+        return await self._require_cp().car_update(*args, **kwargs)
+
+    def status_snapshot(self, *args, **kwargs):
+        cp = self._current_cp
+        if cp is None:
+            # Render a synthetic snapshot so dashboard doesn't 500.
+            cid = args[0] if args else kwargs.get("connector_id")
+            return {
+                "connector_id": cid, "status": "Unavailable",
+                "transaction_id": None, "delivering_kw": 0.0,
+                "energy_wh": 0.0, "power_w": 0.0, "voltage_v": self.cfg.voltage,
+                "current_a": 0.0, "soc_percent": None,
+                "id_tag": None, "profile_limit_kw": None,
+                "error_code": "OCPP disconnected",
+            }
+        return cp.status_snapshot(*args, **kwargs)
+
+    def station_info(self):
+        cp = self._current_cp
+        if cp is None:
+            return {
+                "charge_point_id": self.cfg.charge_point_id,
+                "vendor": self.cfg.vendor, "model": self.cfg.model,
+                "firmware_version": self.cfg.firmware_version,
+                "cpms_url": self.cfg.cpms_url,
+                "connector_count": self.cfg.connector_count,
+                "connector_type": self.cfg.connector_type,
+                "connectors": list(range(1, self.cfg.connector_count + 1)),
+                "max_power_kw": self.cfg.max_power_kw,
+                "station_max_kw": self.cfg.station_max_kw,
+                "voltage": self.cfg.voltage, "phases": self.cfg.phases,
+                "ocpp_version": "1.6J",
+                "ocpp_connected": False,
+            }
+        info = cp.station_info()
+        info["ocpp_connected"] = True
+        return info
+
+    # ----- internals -------------------------------------------------
+
+    def _require_cp(self) -> VirtualCharger:
+        if self._current_cp is None:
+            raise RuntimeError("OCPP session not running — set CPMS URL in /settings")
+        return self._current_cp
+
+    async def _run_session(self) -> None:
+        """One OCPP session: connect, run until stop, retry on error."""
+        backoff = 2.0
+        while not self._stop.is_set():
+            url = self.cfg.ws_url()
+            logger.info("connecting OCPP to %s as %s", url, self.cfg.charge_point_id)
+            try:
+                async with websockets.connect(
+                    url,
+                    subprotocols=["ocpp1.6"],
+                    ping_interval=20,
+                    ping_timeout=20,
+                    open_timeout=10,
+                ) as ws:
+                    cp = VirtualCharger(self.cfg, ws)
+                    self._current_cp = cp
+                    backoff = 2.0  # reset on successful connect
+                    try:
+                        await cp.run()
+                    finally:
+                        self._current_cp = None
+                # Normal exit (stop_event set) — leave the loop.
+                if self._stop.is_set():
+                    return
+            except asyncio.CancelledError:
+                logger.info("OCPP session cancelled")
+                self._current_cp = None
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("OCPP session error: %s — retrying in %.1fs",
+                               exc, backoff)
+                self._current_cp = None
+                try:
+                    await asyncio.sleep(backoff)
+                except asyncio.CancelledError:
+                    raise
+                backoff = min(backoff * 2, 60.0)
+
+    async def run(self) -> None:
+        """Bring up cable API + OCPP session. Returns when stop()ed."""
+        self._cable_runner = await car_link.serve(
+            self, host=self.cfg.car_api_host, port=self.cfg.car_api_port
+        )
+        # car_link picks the supervisor up via supervisor=, see below.
         try:
-            await cp.run()
+            self._session_task = asyncio.create_task(
+                self._run_session(), name="ocpp-session"
+            )
+            await self._stop.wait()
         finally:
-            await runner.cleanup()
+            self._stop.set()
+            if self._session_task is not None and not self._session_task.done():
+                self._session_task.cancel()
+                try:
+                    await self._session_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if self._cable_runner is not None:
+                await self._cable_runner.cleanup()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+async def connect_and_run(cfg: ChargerConfig) -> None:
+    """Run a charger supervisor until cancelled."""
+    sup = ChargerSupervisor(cfg)
+    await sup.run()
